@@ -31,7 +31,7 @@ if [[ "$PURGE" -eq 1 ]]; then
   rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/kael"
   echo "Removed ~/.config/kael (--purge)."
 else
-  echo "Kept your config (~/.config/kael) and notes/memories (~/KaelNotes)."
+  echo "Kept your config (~/.config/kael) and Kael folder (including notes/memories)."
   echo "Pass --purge to also remove ~/.config/kael."
 fi
 

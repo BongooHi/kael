@@ -159,6 +159,7 @@ ApplicationWindow {
 
     function goToWelcomeStep(targetStep) {
         if (targetStep === welcomeStep) return;
+        if (welcomeStep === 4 && targetStep !== 4) backend.stopVoiceCalibration();
         stepDirection = targetStep > welcomeStep ? 1 : -1;
         welcomeStep = targetStep;
     }
@@ -173,6 +174,7 @@ ApplicationWindow {
     onInWelcomeModeChanged: {
         backend.setWelcomeWizardActive(inWelcomeMode);
         if (!inWelcomeMode) {
+            backend.stopVoiceCalibration();
             tabTransition.restart();
         }
     }
@@ -186,6 +188,16 @@ ApplicationWindow {
         target: backend
         function onConfigChanged() {
             win.loadDraftFromBackend();
+        }
+        function onCalibrationApplied(patchJson) {
+            try {
+                let patch = JSON.parse(patchJson || "{}");
+                let next = Object.assign({}, win.draft);
+                for (let k in patch) {
+                    next[k] = patch[k];
+                }
+                win.draft = next;
+            } catch (e) {}
         }
         function onToastEmitted(msg, isErr) {
             win.toastText = msg;
@@ -645,6 +657,424 @@ ApplicationWindow {
         }
     }
 
+    // Reusable Multi-Step Guided Voice Calibration Wizard
+    component KSiriVoiceCalibration: ColumnLayout {
+        id: siriWiz
+        property bool isModal: false
+        readonly property var sw: win.getThemeSwatches()
+        readonly property var res: backend.calibResults || ({})
+        readonly property bool isPassGlow: backend.calibStepPassed || backend.calibVerifyTriggered
+
+        spacing: 14
+
+        // Stepper pills across the 5 calibration phases
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 6
+
+            Repeater {
+                model: [
+                    { step: 1, label: "1. Room Silence" },
+                    { step: 2, label: "2. “Hey Kael”" },
+                    { step: 3, label: "3. Screen Phrase" },
+                    { step: 4, label: "4. Stats Phrase" },
+                    { step: 5, label: "5. Live Verify" }
+                ]
+                delegate: Rectangle {
+                    readonly property bool cur: backend.calibStep === modelData.step
+                    readonly property bool done: backend.calibStep > modelData.step || (modelData.step === 5 && Boolean(siriWiz.res.voice_calibrated) && backend.calibStep === 5)
+                    Layout.fillWidth: true
+                    implicitHeight: 28
+                    radius: 14
+                    color: cur
+                        ? Qt.rgba(0.80, 0.65, 0.97, 0.22)
+                        : (done ? Qt.rgba(0.65, 0.89, 0.63, 0.14) : win.cMantle)
+                    border.width: 1
+                    border.color: cur
+                        ? win.cMauve
+                        : (done ? Qt.rgba(0.65, 0.89, 0.63, 0.45) : win.cSurface0)
+                    Behavior on color { ColorAnimation { duration: 160 } }
+                    Behavior on border.color { ColorAnimation { duration: 160 } }
+
+                    Text {
+                        anchors.centerIn: parent
+                        text: (done && !cur ? "✓ " : "") + modelData.label
+                        color: cur ? win.cMauve : (done ? win.cGreen : win.cMuted)
+                        font.pixelSize: 11
+                        font.weight: cur ? Font.Bold : Font.Medium
+                        elide: Text.ElideRight
+                    }
+                }
+            }
+        }
+
+        // Main Siri Orb + Progress Ring + Guided Phrase Stage
+        Rectangle {
+            Layout.fillWidth: true
+            implicitHeight: stageRow.implicitHeight + 32
+            radius: 14
+            color: win.cMantle
+            border.width: 1.5
+            border.color: backend.calibVerifyTriggered
+                ? win.cGreen
+                : (backend.calibRunning ? Qt.rgba(0.80, 0.65, 0.97, 0.45) : win.cSurface0)
+            Behavior on border.color { ColorAnimation { duration: 180 } }
+
+            RowLayout {
+                id: stageRow
+                anchors.fill: parent
+                anchors.margins: 16
+                spacing: 22
+
+                // Animated Concentric Siri Aura + Progress Ring
+                Item {
+                    Layout.preferredWidth: 144
+                    Layout.preferredHeight: 144
+                    Layout.alignment: Qt.AlignVCenter
+
+                    // Outer reactive audio halo 1
+                    Rectangle {
+                        anchors.centerIn: parent
+                        width: 124
+                        height: 124
+                        radius: 62
+                        scale: backend.calibRunning ? (1.0 + backend.calibLiveLevel * 0.26) : 0.96
+                        opacity: backend.calibRunning ? (0.14 + backend.calibLiveLevel * 0.28) : 0.08
+                        color: siriWiz.isPassGlow ? win.cGreen : siriWiz.sw[0]
+                        Behavior on scale { NumberAnimation { duration: 80; easing.type: Easing.OutQuad } }
+                        Behavior on opacity { NumberAnimation { duration: 90 } }
+                        Behavior on color { ColorAnimation { duration: 200 } }
+                    }
+
+                    // Inner breathing gradient orb
+                    Rectangle {
+                        anchors.centerIn: parent
+                        width: 96
+                        height: 96
+                        radius: 48
+                        scale: backend.calibRunning ? (0.94 + backend.calibLiveLevel * 0.18) : 0.92
+                        opacity: 0.22
+                        gradient: Gradient {
+                            GradientStop { position: 0.0; color: siriWiz.isPassGlow ? win.cGreen : siriWiz.sw[0] }
+                            GradientStop { position: 0.5; color: siriWiz.isPassGlow ? win.cCyan : siriWiz.sw[1] }
+                            GradientStop { position: 1.0; color: siriWiz.sw[2] }
+                        }
+                        Behavior on scale { NumberAnimation { duration: 90; easing.type: Easing.OutQuad } }
+                        RotationAnimation on rotation {
+                            running: backend.calibRunning
+                            from: 0; to: 360
+                            duration: 5500
+                            loops: Animation.Infinite
+                        }
+                    }
+
+                    // Smooth Progress Ring Canvas
+                    Canvas {
+                        id: calibRingCanvas
+                        anchors.fill: parent
+                        property real arcProgress: backend.calibProgress
+                        property color accentA: siriWiz.isPassGlow ? win.cGreen : siriWiz.sw[0]
+                        property color accentB: siriWiz.isPassGlow ? win.cCyan : siriWiz.sw[1]
+
+                        Behavior on arcProgress { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
+                        onArcProgressChanged: requestPaint()
+                        onAccentAChanged: requestPaint()
+                        onAccentBChanged: requestPaint()
+                        Component.onCompleted: requestPaint()
+
+                        onPaint: {
+                            let ctx = getContext("2d");
+                            ctx.reset();
+                            let cx = width / 2.0;
+                            let cy = height / 2.0;
+                            let r = Math.min(cx, cy) - 9.0;
+
+                            // Track circle
+                            ctx.beginPath();
+                            ctx.arc(cx, cy, r, 0, Math.PI * 2.0, false);
+                            ctx.lineWidth = 7.0;
+                            ctx.strokeStyle = "#28293D";
+                            ctx.stroke();
+
+                            // Active progress arc
+                            let p = Math.max(0.0, Math.min(1.0, arcProgress));
+                            if (p > 0.005) {
+                                let startA = -Math.PI / 2.0;
+                                let endA = startA + Math.PI * 2.0 * p;
+                                let grad = ctx.createLinearGradient(0, 0, width, height);
+                                grad.addColorStop(0.0, accentA.toString());
+                                grad.addColorStop(1.0, accentB.toString());
+                                ctx.beginPath();
+                                ctx.arc(cx, cy, r, startA, endA, false);
+                                ctx.lineWidth = 7.5;
+                                ctx.lineCap = "round";
+                                ctx.strokeStyle = grad;
+                                ctx.stroke();
+                            }
+                        }
+                    }
+
+                    // Center Icon + Live RMS Readout
+                    Column {
+                        anchors.centerIn: parent
+                        spacing: 3
+                        Text {
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            text: backend.calibVerifyTriggered
+                                ? "✓"
+                                : (backend.calibStepPassed && backend.calibStep < 5
+                                    ? "✓"
+                                    : (backend.calibRunning ? "◉" : "✦"))
+                            color: siriWiz.isPassGlow ? win.cGreen : win.cMauve
+                            font.pixelSize: 28
+                            font.bold: true
+                        }
+                        Text {
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            text: backend.calibRunning
+                                ? (Math.round(backend.calibLiveRms) + " RMS")
+                                : (Boolean(siriWiz.res.voice_calibrated) ? "Calibrated" : "Ready")
+                            color: win.cSubtext
+                            font.pixelSize: 11
+                            font.weight: Font.DemiBold
+                        }
+                    }
+                }
+
+                // Right Column: Guided Prompt + 24-Bar Siri Waveform + Live Transcript
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 10
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+                        KBadge {
+                            label: backend.calibStepTitle
+                            badgeColor: siriWiz.isPassGlow ? win.cGreen : win.cCyan
+                        }
+                        Item { Layout.fillWidth: true }
+                        KBadge {
+                            visible: Boolean(siriWiz.res.voice_calibrated)
+                            label: String(siriWiz.res.preset_label || "Calibrated")
+                            badgeColor: win.cMauve
+                        }
+                    }
+
+                    Text {
+                        text: (backend.calibStep >= 2 && backend.calibStep <= 4)
+                            ? ("“" + backend.calibPrompt + "”")
+                            : backend.calibPrompt
+                        color: backend.calibVerifyTriggered ? win.cGreen : win.cText
+                        font.pixelSize: (backend.calibStep >= 2 && backend.calibStep <= 4) ? 22 : 18
+                        font.bold: true
+                        wrapMode: Text.WordWrap
+                        Layout.fillWidth: true
+                        Behavior on color { ColorAnimation { duration: 150 } }
+                    }
+
+                    Text {
+                        text: backend.calibHint
+                        color: win.cSubtext
+                        font.pixelSize: 12
+                        wrapMode: Text.WordWrap
+                        Layout.fillWidth: true
+                    }
+
+                    // 24-Bar Symmetric Siri Live Waveform Visualizer
+                    Rectangle {
+                        Layout.fillWidth: true
+                        implicitHeight: 46
+                        radius: 10
+                        color: win.cCrust
+                        border.width: 1
+                        border.color: win.cSurface0
+
+                        Row {
+                            anchors.centerIn: parent
+                            spacing: 5
+                            Repeater {
+                                model: 24
+                                delegate: Rectangle {
+                                    readonly property real barVal: (backend.calibWaveform && backend.calibWaveform.length > index)
+                                        ? Number(backend.calibWaveform[index])
+                                        : 0.08
+                                    width: 5
+                                    height: Math.max(4, Math.round(barVal * 34))
+                                    radius: 2.5
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    color: backend.calibVerifyTriggered
+                                        ? win.cGreen
+                                        : (index < 8 ? siriWiz.sw[0] : (index < 16 ? siriWiz.sw[1] : siriWiz.sw[2]))
+                                    opacity: backend.calibRunning ? (0.45 + barVal * 0.55) : 0.32
+                                    Behavior on height { NumberAnimation { duration: 55; easing.type: Easing.OutQuad } }
+                                    Behavior on color { ColorAnimation { duration: 150 } }
+                                }
+                            }
+                        }
+                    }
+
+                    // Live Vosk Recognition / Status Pill
+                    Rectangle {
+                        Layout.fillWidth: true
+                        implicitHeight: liveStatusRow.implicitHeight + 14
+                        radius: 9
+                        color: backend.calibVerifyTriggered
+                            ? Qt.rgba(0.65, 0.89, 0.63, 0.16)
+                            : Qt.rgba(0.54, 0.71, 0.98, 0.10)
+                        border.width: 1
+                        border.color: backend.calibVerifyTriggered
+                            ? Qt.rgba(0.65, 0.89, 0.63, 0.50)
+                            : Qt.rgba(0.54, 0.71, 0.98, 0.26)
+                        Behavior on color { ColorAnimation { duration: 150 } }
+
+                        RowLayout {
+                            id: liveStatusRow
+                            anchors.fill: parent
+                            anchors.margins: 7
+                            anchors.leftMargin: 11
+                            anchors.rightMargin: 11
+                            spacing: 8
+
+                            Rectangle {
+                                width: 8; height: 8; radius: 4
+                                color: backend.calibVerifyTriggered
+                                    ? win.cGreen
+                                    : (backend.calibRunning ? win.cCyan : win.cMuted)
+                            }
+                            Text {
+                                text: backend.calibStep === 5
+                                    ? backend.calibVerifyText
+                                    : (backend.calibTranscript !== ""
+                                        ? ("Heard live: “" + backend.calibTranscript + "”")
+                                        : backend.calibStatus)
+                                color: backend.calibVerifyTriggered ? win.cGreen : win.cText
+                                font.pixelSize: 12
+                                font.weight: backend.calibVerifyTriggered ? Font.Bold : Font.Medium
+                                elide: Text.ElideRight
+                                Layout.fillWidth: true
+                            }
+                            KBadge {
+                                visible: backend.calibStep === 5 && backend.calibVerifyCount > 0
+                                label: backend.calibVerifyCount + "× Triggered (" + Math.round(backend.calibVerifyConfidence * 100) + "%)"
+                                badgeColor: win.cGreen
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Computed Acoustic & Hybrid VAD Profile Summary Grid
+        GridLayout {
+            Layout.fillWidth: true
+            columns: 4
+            columnSpacing: 10
+            rowSpacing: 10
+
+            Repeater {
+                model: [
+                    {
+                        title: "Mic Input Gain",
+                        val: Number(siriWiz.res.mic_gain !== undefined ? siriWiz.res.mic_gain : 1.0).toFixed(2) + "×",
+                        sub: ((Number(siriWiz.res.gain_db || 0) >= 0 ? "+" : "") + Number(siriWiz.res.gain_db || 0).toFixed(1) + " dB · soft-limited"),
+                        col: win.cMauve
+                    },
+                    {
+                        title: "Dynamic Noise Gate",
+                        val: Math.round(Number(siriWiz.res.noise_gate_rms || 180)) + " RMS",
+                        sub: "Floor " + Math.round(Number(siriWiz.res.ambient_noise_rms || 65)) + " → Speech " + Math.round(Number(siriWiz.res.speech_rms_avg || 650)),
+                        col: win.cCyan
+                    },
+                    {
+                        title: "Vosk Wake Confidence",
+                        val: Math.round(Number(siriWiz.res.wake_confidence || 0.78) * 100) + "% gate",
+                        sub: "Voice avg " + Math.round(Number(siriWiz.res.measured_confidence || 0.78) * 100) + "% · " + Math.round(Number(siriWiz.res.wake_min_rms || 320)) + " RMS",
+                        col: win.cGreen
+                    },
+                    {
+                        title: "Hybrid VAD Cutoff",
+                        val: Math.round(Number(siriWiz.res.local_silence_ms || 260)) + " ms",
+                        sub: Math.round(Number(siriWiz.res.vad_prefix_padding_ms || 30)) + "ms pad · " + String(siriWiz.res.vad_start_sensitivity || "HIGH") + "/" + String(siriWiz.res.vad_end_sensitivity || "HIGH"),
+                        col: win.cBlue
+                    }
+                ]
+                delegate: Rectangle {
+                    Layout.fillWidth: true
+                    implicitHeight: 64
+                    radius: 11
+                    color: win.cMantle
+                    border.width: 1
+                    border.color: win.cSurface0
+
+                    ColumnLayout {
+                        anchors.fill: parent
+                        anchors.margins: 10
+                        spacing: 2
+                        Text { text: modelData.title; color: win.cMuted; font.pixelSize: 10 }
+                        Text { text: modelData.val; color: modelData.col; font.pixelSize: 15; font.bold: true }
+                        Text { text: modelData.sub; color: win.cSubtext; font.pixelSize: 10; elide: Text.ElideRight; Layout.fillWidth: true }
+                    }
+                }
+            }
+        }
+
+        // Calibration Controls Footer
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 10
+
+            KButton {
+                visible: !backend.calibRunning || backend.calibStep === 5
+                text: Boolean(siriWiz.res.voice_calibrated) || backend.calibStep === 5
+                    ? "✦ Recalibrate All Steps"
+                    : "✦ Start Voice Calibration"
+                primary: !siriWiz.isModal || backend.calibStep < 5
+                onClicked: backend.startVoiceCalibration()
+            }
+
+            KButton {
+                visible: backend.calibRunning && backend.calibStep >= 1 && backend.calibStep <= 4
+                text: "Stop Capture"
+                danger: true
+                onClicked: backend.stopVoiceCalibration()
+            }
+
+            KButton {
+                visible: backend.calibRunning && backend.calibStep >= 1 && backend.calibStep <= 4
+                text: "Restart Step 1"
+                onClicked: backend.startVoiceCalibration()
+            }
+
+            KButton {
+                visible: !backend.calibRunning
+                text: "Quick Trigger Test"
+                onClicked: backend.startVerificationOnly()
+            }
+
+            KButton {
+                visible: backend.calibRunning && backend.calibStep === 5
+                text: "Pause Test"
+                onClicked: backend.stopVoiceCalibration()
+            }
+
+            Item { Layout.fillWidth: true }
+
+            KButton {
+                text: "Reset to Defaults"
+                danger: true
+                onClicked: backend.resetCalibrationDefaults()
+            }
+
+            KButton {
+                visible: siriWiz.isModal
+                text: "Done & Apply ✓"
+                primary: true
+                onClicked: backend.closeCalibrationModal(true)
+            }
+        }
+    }
+
     // ==================== 1. FIRST-RUN WELCOME WIZARD ====================
 
     Item {
@@ -725,7 +1155,7 @@ ApplicationWindow {
             color: win.cSurface0
             Rectangle {
                 height: parent.height
-                width: parent.width * ((win.welcomeStep + 1) / 4.0)
+                width: parent.width * ((win.welcomeStep + 1) / 5.0)
                 Behavior on width { NumberAnimation { duration: 420; easing.type: Easing.OutExpo } }
                 gradient: Gradient {
                     orientation: Gradient.Horizontal
@@ -774,7 +1204,7 @@ ApplicationWindow {
                 RowLayout {
                     spacing: 7
                     Repeater {
-                        model: ["Welcome", "API Key", "Voice & Vibe", "Looks & Wake"]
+                        model: ["Welcome", "API Key", "Voice & Vibe", "Looks & Wake", "Voice Calibration"]
                         delegate: Rectangle {
                             readonly property bool isCurrent: index === win.welcomeStep
                             readonly property bool isDone: index < win.welcomeStep
@@ -818,6 +1248,7 @@ ApplicationWindow {
                     onClicked: {
                         backend.stopVoicePreview();
                         backend.stopMicTest();
+                        backend.stopVoiceCalibration();
                         win.inWelcomeMode = false;
                     }
                 }
@@ -938,7 +1369,7 @@ ApplicationWindow {
                                                 font.bold: true
                                             }
                                             Text {
-                                                text: "Your always-listening Linux AI voice assistant powered by Gemini 3.8 Live, offline Vosk wake-word detection, GPU edge glow, and safe desktop automation."
+                                                text: "Your always-listening Linux AI voice assistant powered by Gemini 4 Live with Hybrid VAD, offline Vosk wake-word detection, GPU edge glow, and safe desktop automation."
                                                 color: win.cSubtext
                                                 font.pixelSize: 13
                                                 wrapMode: Text.WordWrap
@@ -1167,7 +1598,7 @@ ApplicationWindow {
 
                                     Text { text: "Connect Google Gemini AI"; color: win.cText; font.pixelSize: 22; font.bold: true }
                                     Text {
-                                        text: "Kael uses Google's Gemini 3.8 Live API for ultra-fast voice conversation and screen vision. Your API key is stored locally inside a private chmod-600 .env file and never shared anywhere else."
+                                        text: "Kael uses Google's Gemini 4 Live API with Hybrid VAD for ultra-fast voice conversation and screen vision. Your API key is stored locally inside a private chmod-600 .env file and never shared anywhere else."
                                         color: win.cSubtext
                                         font.pixelSize: 13
                                         wrapMode: Text.WordWrap
@@ -1591,6 +2022,44 @@ ApplicationWindow {
                                 }
                             }
                         }
+
+                        // ---- STEP 4: GUIDED VOICE CALIBRATION ----
+                        Item {
+                            width: wizardViewport.width
+                            height: wizardViewport.height
+                            readonly property bool activePage: win.welcomeStep === 4
+                            opacity: activePage ? 1.0 : 0.22
+                            scale: activePage ? 1.0 : 0.95
+                            Behavior on opacity { NumberAnimation { duration: 340; easing.type: Easing.OutCubic } }
+                            Behavior on scale { NumberAnimation { duration: 380; easing.type: Easing.OutCubic } }
+
+                            Flickable {
+                                anchors.fill: parent
+                                anchors.margins: 28
+                                contentWidth: width
+                                contentHeight: step4Col.implicitHeight + 12
+                                clip: true
+                                ColumnLayout {
+                                    id: step4Col
+                                    width: parent.width
+                                    spacing: 12
+
+                                    Text { text: "Calibrate Your Voice & Microphone"; color: win.cText; font.pixelSize: 22; font.bold: true }
+                                    Text {
+                                        text: "Train Kael to your room's silence floor and speaking level in ~15 seconds so wake words trigger reliably and Hybrid VAD responds with zero lag. (Optional — you can also recalibrate anytime in Settings.)"
+                                        color: win.cSubtext
+                                        font.pixelSize: 13
+                                        wrapMode: Text.WordWrap
+                                        Layout.fillWidth: true
+                                    }
+
+                                    KSiriVoiceCalibration {
+                                        Layout.fillWidth: true
+                                        isModal: false
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1612,7 +2081,7 @@ ApplicationWindow {
                 Row {
                     spacing: 8
                     Repeater {
-                        model: 4
+                        model: 5
                         delegate: Rectangle {
                             readonly property bool isCur: index === win.welcomeStep
                             width: isCur ? 26 : 8
@@ -1636,13 +2105,13 @@ ApplicationWindow {
                 KButton {
                     text: win.welcomeStep === 0 ? "Let's Set Up Kael →" : "Next →"
                     primary: true
-                    visible: win.welcomeStep < 3
+                    visible: win.welcomeStep < 4
                     onClicked: win.goToWelcomeStep(win.welcomeStep + 1)
                 }
                 KButton {
                     text: "Save & Launch Kael ✓"
                     primary: true
-                    visible: win.welcomeStep === 3
+                    visible: win.welcomeStep === 4
                     onClicked: {
                         backend.finishOnboarding(JSON.stringify(win.draft), win.draftApiKey);
                         win.inWelcomeMode = false;
@@ -1818,6 +2287,54 @@ ApplicationWindow {
                 }
 
                 Item { Layout.fillHeight: true }
+
+                // Master Kael Power toggle card in sidebar (1-click disable/enable from any tab)
+                Rectangle {
+                    Layout.fillWidth: true
+                    implicitHeight: pwrRow.implicitHeight + 16
+                    radius: 10
+                    color: backend.kaelRunning ? Qt.rgba(0.65, 0.89, 0.63, 0.11) : Qt.rgba(0.95, 0.55, 0.66, 0.11)
+                    border.width: 1
+                    border.color: backend.kaelRunning ? Qt.rgba(0.65, 0.89, 0.63, 0.36) : Qt.rgba(0.95, 0.55, 0.66, 0.36)
+                    Behavior on color { ColorAnimation { duration: 180 } }
+                    Behavior on border.color { ColorAnimation { duration: 180 } }
+
+                    RowLayout {
+                        id: pwrRow
+                        anchors.fill: parent
+                        anchors.margins: 8
+                        spacing: 8
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 1
+                            RowLayout {
+                                spacing: 6
+                                Rectangle {
+                                    width: 7
+                                    height: 7
+                                    radius: 4
+                                    color: backend.kaelRunning ? win.cGreen : win.cRed
+                                    Behavior on color { ColorAnimation { duration: 180 } }
+                                }
+                                Text {
+                                    text: backend.daemonBusy ? (backend.kaelRunning ? "Stopping..." : "Starting...") : (backend.kaelRunning ? "Kael Enabled" : "Kael Disabled")
+                                    color: backend.kaelRunning ? win.cGreen : win.cRed
+                                    font.pixelSize: 12
+                                    font.bold: true
+                                }
+                            }
+                            Text {
+                                text: backend.kaelRunning ? "Active in background" : "Stopped — mic off"
+                                color: win.cMuted
+                                font.pixelSize: 10
+                            }
+                        }
+                        KSwitch {
+                            checked: backend.kaelRunning
+                            onToggled: v => backend.setDaemonRunning(v)
+                        }
+                    }
+                }
 
                 // Setup Quiet Mode toggle card in sidebar
                 Rectangle {
@@ -2020,10 +2537,26 @@ ApplicationWindow {
 
                                         RowLayout {
                                             spacing: 10
-                                            KButton { text: "Wake Kael Now"; primary: true; onClicked: backend.wakeKael() }
-                                            KButton { text: "Restart Services"; onClicked: backend.restartServices() }
+                                            KButton {
+                                                text: backend.daemonBusy ? (backend.kaelRunning ? "Disabling..." : "Enabling...") : (backend.kaelRunning ? "Disable Kael" : "Enable Kael")
+                                                danger: backend.kaelRunning
+                                                primary: !backend.kaelRunning
+                                                disabled: backend.daemonBusy
+                                                onClicked: backend.setDaemonRunning(!backend.kaelRunning)
+                                            }
+                                            KButton {
+                                                text: "Wake Kael Now"
+                                                primary: backend.kaelRunning
+                                                disabled: !backend.kaelRunning || backend.daemonBusy
+                                                onClicked: backend.wakeKael()
+                                            }
+                                            KButton {
+                                                text: "✦ Recalibrate Voice"
+                                                onClicked: backend.openCalibrationModal()
+                                            }
+                                            KButton { text: "Restart"; disabled: backend.daemonBusy; onClicked: backend.restartServices() }
                                             KButton { text: "Live Logs"; onClicked: backend.openLogsTerminal() }
-                                            KButton { text: "Notes Folder"; onClicked: backend.openNotesFolder() }
+                                            KButton { text: "Notes"; onClicked: backend.openNotesFolder() }
                                         }
                                     }
                                 }
@@ -2107,7 +2640,7 @@ ApplicationWindow {
                                         spacing: 12
 
                                         Text { text: "Google Gemini API Key"; color: win.cText; font.pixelSize: 14; font.bold: true }
-                                        Text { text: "Stored locally in .env (chmod 600). Used for Gemini 3.8 Live voice & Gemini vision."; color: win.cMuted; font.pixelSize: 12 }
+                                        Text { text: "Stored locally in .env (chmod 600). Used for Gemini 4 Live voice (Hybrid VAD) & Gemini vision."; color: win.cMuted; font.pixelSize: 12 }
 
                                         RowLayout {
                                             Layout.fillWidth: true
@@ -2574,6 +3107,82 @@ ApplicationWindow {
                                 anchors.margins: 24
                                 spacing: 16
 
+                                // Hero Guided Voice Calibration Card
+                                KCard {
+                                    Layout.fillWidth: true
+                                    implicitHeight: calibHeroCol.implicitHeight + 32
+                                    border.color: Boolean(win.getDraft("voice_calibrated", false))
+                                        ? Qt.rgba(0.65, 0.89, 0.63, 0.40)
+                                        : Qt.rgba(0.80, 0.65, 0.97, 0.42)
+
+                                    ColumnLayout {
+                                        id: calibHeroCol
+                                        anchors.fill: parent
+                                        anchors.margins: 16
+                                        spacing: 12
+
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 10
+                                            Text {
+                                                text: "Guided Voice & Room Calibration"
+                                                color: win.cText
+                                                font.pixelSize: 15
+                                                font.bold: true
+                                            }
+                                            KBadge {
+                                                label: Boolean(win.getDraft("voice_calibrated", false)) ? "CALIBRATED ✓" : "DEFAULT PROFILE"
+                                                badgeColor: Boolean(win.getDraft("voice_calibrated", false)) ? win.cGreen : win.cBlue
+                                            }
+                                            KBadge {
+                                                label: String((backend.calibResults && backend.calibResults.preset_label) || "Balanced")
+                                                badgeColor: win.cMauve
+                                            }
+                                            Item { Layout.fillWidth: true }
+                                        }
+
+                                        Text {
+                                            text: "Runs a guided 4-step acoustic wizard over PipeWire (2.5s ambient room floor + 3 guided wake & command phrases) to automatically dial in software mic gain, dynamic noise gate, Vosk wake confidence, and Hybrid VAD cutoff."
+                                            color: win.cSubtext
+                                            font.pixelSize: 12
+                                            wrapMode: Text.WordWrap
+                                            Layout.fillWidth: true
+                                        }
+
+                                        Text {
+                                            text: "Active profile:  Gain " + Number(win.getDraft("mic_gain", 1.0)).toFixed(2) + "×   •   Ambient " + Math.round(Number(win.getDraft("ambient_noise_rms", 65))) + " RMS → Gate " + Math.round(Number(win.getDraft("noise_gate_rms", 180))) + " RMS → Speech " + Math.round(Number(win.getDraft("speech_rms_avg", 650))) + " RMS   •   Local VAD " + Math.round(Number(win.getDraft("local_silence_ms", 260))) + "ms"
+                                            color: win.cCyan
+                                            font.pixelSize: 11
+                                            font.weight: Font.DemiBold
+                                            wrapMode: Text.WordWrap
+                                            Layout.fillWidth: true
+                                        }
+
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 10
+                                            KButton {
+                                                text: Boolean(win.getDraft("voice_calibrated", false)) ? "✦ Recalibrate Voice" : "✦ Calibrate Voice Now"
+                                                primary: true
+                                                onClicked: backend.openCalibrationModal()
+                                            }
+                                            KButton {
+                                                text: "Live Trigger Test"
+                                                onClicked: {
+                                                    backend.openCalibrationModal();
+                                                    backend.startVerificationOnly();
+                                                }
+                                            }
+                                            Item { Layout.fillWidth: true }
+                                            KButton {
+                                                text: "Reset Calibration Defaults"
+                                                danger: true
+                                                onClicked: backend.resetCalibrationDefaults()
+                                            }
+                                        }
+                                    }
+                                }
+
                                 KCard {
                                     Layout.fillWidth: true
                                     implicitHeight: wwCardCol.implicitHeight + 32
@@ -2583,7 +3192,27 @@ ApplicationWindow {
                                         anchors.margins: 16
                                         spacing: 14
 
-                                        Text { text: "Offline Vosk Wake Word"; color: win.cText; font.pixelSize: 14; font.bold: true }
+                                        Text { text: "Microphone Gain & Offline Vosk Wake Word"; color: win.cText; font.pixelSize: 14; font.bold: true }
+
+                                        KSlider {
+                                            title: "Software Mic Input Gain Multiplier"
+                                            subtitle: "Boosts quiet laptop mics or tames hot USB condensers with built-in soft-knee anti-clipping protection."
+                                            from: 0.30; to: 3.60; stepSize: 0.05
+                                            value: Number(win.getDraft("mic_gain", 1.0))
+                                            valueText: Number(win.getDraft("mic_gain", 1.0)).toFixed(2) + "×"
+                                            onMovedValue: v => win.setDraft("mic_gain", Number(v.toFixed(2)))
+                                        }
+
+                                        Rectangle { Layout.fillWidth: true; height: 1; color: win.cSurface0 }
+
+                                        KToggleRow {
+                                            title: "Always-on voice wake word"
+                                            subtitle: "Turn off for Hotkey-Only Mode (zero microphone listening in standby; wake via hotkey or Settings)."
+                                            checked: Boolean(win.getDraft("wake_word_enabled", true))
+                                            onToggled: v => win.setDraft("wake_word_enabled", v)
+                                        }
+
+                                        Rectangle { Layout.fillWidth: true; height: 1; color: win.cSurface0 }
 
                                         ColumnLayout {
                                             Layout.fillWidth: true
@@ -2600,19 +3229,130 @@ ApplicationWindow {
                                         KSlider {
                                             title: "Recognition Confidence Threshold"
                                             subtitle: "Higher reduces false wakes from background chatter; lower makes triggering easier."
-                                            from: 0.30; to: 0.95; stepSize: 0.05
-                                            value: Number(win.getDraft("wake_confidence", 0.70))
-                                            valueText: Math.round(Number(win.getDraft("wake_confidence", 0.70)) * 100) + "%"
+                                            from: 0.30; to: 0.95; stepSize: 0.02
+                                            value: Number(win.getDraft("wake_confidence", 0.78))
+                                            valueText: Math.round(Number(win.getDraft("wake_confidence", 0.78)) * 100) + "%"
                                             onMovedValue: v => win.setDraft("wake_confidence", Number(v.toFixed(2)))
                                         }
 
                                         KSlider {
-                                            title: "Close-Mic Loudness Gate (Min RMS)"
-                                            subtitle: "Audio quieter than this level is ignored in standby (blocks distant room noise)."
-                                            from: 50; to: 900; stepSize: 10
-                                            value: Number(win.getDraft("wake_min_rms", 220))
-                                            valueText: Math.round(Number(win.getDraft("wake_min_rms", 220))) + " RMS"
+                                            title: "Close-Mic Standby Gate (Wake Min RMS)"
+                                            subtitle: "Speech quieter than this post-gain level is ignored in standby (blocks distant noise & phone speakers)."
+                                            from: 50; to: 1100; stepSize: 10
+                                            value: Number(win.getDraft("wake_min_rms", 320))
+                                            valueText: Math.round(Number(win.getDraft("wake_min_rms", 320))) + " RMS"
                                             onMovedValue: v => win.setDraft("wake_min_rms", Math.round(v))
+                                        }
+                                    }
+                                }
+
+                                // Gemini 4 Live Hybrid VAD & Sensitivity Tuning Card
+                                KCard {
+                                    Layout.fillWidth: true
+                                    implicitHeight: vadCol.implicitHeight + 32
+                                    ColumnLayout {
+                                        id: vadCol
+                                        anchors.fill: parent
+                                        anchors.margins: 16
+                                        spacing: 14
+
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            Text { text: "Gemini 4 Live Hybrid VAD & Sensitivity"; color: win.cText; font.pixelSize: 14; font.bold: true; Layout.fillWidth: true }
+                                            KBadge {
+                                                label: Boolean(win.getDraft("hybrid_vad_enabled", true)) ? "HYBRID VAD" : "SERVER VAD"
+                                                badgeColor: Boolean(win.getDraft("hybrid_vad_enabled", true)) ? win.cGreen : win.cBlue
+                                            }
+                                        }
+
+                                        KToggleRow {
+                                            title: "Hybrid VAD (Instant Local End-of-Speech)"
+                                            subtitle: "Keeps Gemini 4 Live server start-of-speech detection while locally firing audio_stream_end over WebSocket the moment you stop speaking."
+                                            checked: Boolean(win.getDraft("hybrid_vad_enabled", true))
+                                            onToggled: v => win.setDraft("hybrid_vad_enabled", v)
+                                        }
+
+                                        KSlider {
+                                            title: "Dynamic Noise-Gate Threshold (Speech vs Silence)"
+                                            subtitle: "Positioned between ambient noise floor and speaking RMS for fast local end-of-speech detection."
+                                            from: 40; to: 1200; stepSize: 10
+                                            value: Number(win.getDraft("noise_gate_rms", 180))
+                                            valueText: Math.round(Number(win.getDraft("noise_gate_rms", 180))) + " RMS"
+                                            onMovedValue: v => win.setDraft("noise_gate_rms", Math.round(v))
+                                        }
+
+                                        KSlider {
+                                            title: "Local Silence Cutoff (Hybrid VAD)"
+                                            subtitle: "Milliseconds of post-speech silence before Kael immediately sends audio_stream_end."
+                                            from: 140; to: 900; stepSize: 20
+                                            value: Number(win.getDraft("local_silence_ms", 260))
+                                            valueText: Math.round(Number(win.getDraft("local_silence_ms", 260))) + " ms"
+                                            onMovedValue: v => win.setDraft("local_silence_ms", Math.round(v))
+                                        }
+
+                                        Rectangle { Layout.fillWidth: true; height: 1; color: win.cSurface0 }
+
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 16
+
+                                            ColumnLayout {
+                                                Layout.fillWidth: true
+                                                spacing: 6
+                                                Text { text: "Server Start-of-Speech Sensitivity"; color: win.cText; font.pixelSize: 12; font.weight: Font.DemiBold }
+                                                RowLayout {
+                                                    spacing: 8
+                                                    Repeater {
+                                                        model: ["HIGH", "LOW"]
+                                                        delegate: KButton {
+                                                            readonly property bool sel: String(win.getDraft("vad_start_sensitivity", "HIGH")) === modelData
+                                                            text: modelData === "HIGH" ? "High (Responsive)" : "Low (Noisy Room)"
+                                                            primary: sel
+                                                            hPad: 12
+                                                            implicitHeight: 30
+                                                            onClicked: win.setDraft("vad_start_sensitivity", modelData)
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            ColumnLayout {
+                                                Layout.fillWidth: true
+                                                spacing: 6
+                                                Text { text: "Server End-of-Speech Sensitivity"; color: win.cText; font.pixelSize: 12; font.weight: Font.DemiBold }
+                                                RowLayout {
+                                                    spacing: 8
+                                                    Repeater {
+                                                        model: ["HIGH", "LOW"]
+                                                        delegate: KButton {
+                                                            readonly property bool sel: String(win.getDraft("vad_end_sensitivity", "HIGH")) === modelData
+                                                            text: modelData === "HIGH" ? "High (Snappy)" : "Low (Patient)"
+                                                            primary: sel
+                                                            hPad: 12
+                                                            implicitHeight: 30
+                                                            onClicked: win.setDraft("vad_end_sensitivity", modelData)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        KSlider {
+                                            title: "Server Prefix Padding"
+                                            subtitle: "Pre-speech audio padding (e.g. 30ms) so your very first consonant is never clipped."
+                                            from: 0; to: 200; stepSize: 5
+                                            value: Number(win.getDraft("vad_prefix_padding_ms", 30))
+                                            valueText: Math.round(Number(win.getDraft("vad_prefix_padding_ms", 30))) + " ms"
+                                            onMovedValue: v => win.setDraft("vad_prefix_padding_ms", Math.round(v))
+                                        }
+
+                                        KSlider {
+                                            title: "Server Silence Duration Fallback"
+                                            subtitle: "Server-side automatic_activity_detection silence timeout fallback."
+                                            from: 100; to: 1000; stepSize: 20
+                                            value: Number(win.getDraft("vad_silence_duration_ms", 200))
+                                            valueText: Math.round(Number(win.getDraft("vad_silence_duration_ms", 200))) + " ms"
+                                            onMovedValue: v => win.setDraft("vad_silence_duration_ms", Math.round(v))
                                         }
                                     }
                                 }
@@ -2648,8 +3388,8 @@ ApplicationWindow {
                                             height: 28
                                             readonly property real maxScale: 1000.0
                                             readonly property real rmsNorm: Math.min(1.0, backend.micRms / maxScale)
-                                            readonly property real gateNorm: Math.min(1.0, Number(win.getDraft("wake_min_rms", 220)) / maxScale)
-                                            readonly property bool aboveGate: backend.micRms >= Number(win.getDraft("wake_min_rms", 220))
+                                            readonly property real gateNorm: Math.min(1.0, Number(win.getDraft("wake_min_rms", 320)) / maxScale)
+                                            readonly property bool aboveGate: backend.micRms >= Number(win.getDraft("wake_min_rms", 320))
 
                                             Rectangle {
                                                 anchors.fill: parent
@@ -2685,14 +3425,14 @@ ApplicationWindow {
                                             Layout.fillWidth: true
                                             Text {
                                                 text: backend.micTesting
-                                                    ? ("Live level: " + Math.round(backend.micRms) + " RMS" + (backend.micRms >= Number(win.getDraft("wake_min_rms", 220)) ? "  (Above gate ✓)" : "  (Below gate)"))
+                                                    ? ("Live level: " + Math.round(backend.micRms) + " RMS" + (backend.micRms >= Number(win.getDraft("wake_min_rms", 320)) ? "  (Above gate ✓)" : "  (Below gate)"))
                                                     : "Click 'Test Microphone' to see your live voice level."
-                                                color: backend.micTesting && backend.micRms >= Number(win.getDraft("wake_min_rms", 220)) ? win.cGreen : win.cSubtext
+                                                color: backend.micTesting && backend.micRms >= Number(win.getDraft("wake_min_rms", 320)) ? win.cGreen : win.cSubtext
                                                 font.pixelSize: 12
                                             }
                                             Item { Layout.fillWidth: true }
                                             Text {
-                                                text: "Gate: " + Math.round(Number(win.getDraft("wake_min_rms", 220))) + " RMS"
+                                                text: "Gate: " + Math.round(Number(win.getDraft("wake_min_rms", 320))) + " RMS"
                                                 color: win.cMuted
                                                 font.pixelSize: 11
                                             }
@@ -2728,9 +3468,9 @@ ApplicationWindow {
                                                 Layout.fillWidth: true
                                                 spacing: 2
                                                 Text { text: "Persistent Long-Term Memory"; color: win.cText; font.pixelSize: 14; font.bold: true }
-                                                Text { text: "Facts Kael automatically remembers every time he wakes up (~/KaelNotes/kael_memory.json)."; color: win.cMuted; font.pixelSize: 12 }
+                                                Text { text: "Facts Kael automatically remembers every time he wakes up (" + backend.appMeta.installDir + "/notes/kael_memory.json)."; color: win.cMuted; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                                             }
-                                            KButton { text: "Open ~/KaelNotes"; onClicked: backend.openNotesFolder() }
+                                            KButton { text: "Open Notes Folder"; onClicked: backend.openNotesFolder() }
                                         }
 
                                         RowLayout {
@@ -2903,7 +3643,7 @@ ApplicationWindow {
                                                     KBadge { label: backend.appMeta.license; badgeColor: win.cGreen }
                                                 }
                                                 Text {
-                                                    text: "Always-listening Linux AI voice assistant with offline Vosk wake word, Gemini 3.8 Live voice & screen vision, hardware-accelerated OpenGL edge glow, and safe desktop automation."
+                                                    text: "Always-listening Linux AI voice assistant with offline Vosk wake word, Gemini 4 Live voice (Hybrid VAD) & screen vision, hardware-accelerated OpenGL edge glow, and safe desktop automation."
                                                     color: win.cSubtext
                                                     font.pixelSize: 12
                                                     wrapMode: Text.WordWrap
@@ -2986,7 +3726,7 @@ ApplicationWindow {
                                             spacing: 4
                                             Text { text: "Powered By"; color: win.cSubtext; font.pixelSize: 12; font.bold: true }
                                             Text {
-                                                text: "Google Gemini 3.8 Live API  •  Vosk Offline Speech Recognition  •  PipeWire / PulseAudio  •  GTK4 + OpenGL GLSL + gtk4-layer-shell  •  Qt6 QML (PyQt6)"
+                                                text: "Google Gemini 4 Live API (Hybrid VAD)  •  Vosk Offline Speech Recognition  •  PipeWire / PulseAudio  •  GTK4 + OpenGL GLSL + gtk4-layer-shell  •  Qt6 QML (PyQt6)"
                                                 color: win.cMuted
                                                 font.pixelSize: 12
                                                 wrapMode: Text.WordWrap
@@ -3109,6 +3849,85 @@ ApplicationWindow {
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // ==================== 3. GUIDED VOICE CALIBRATION MODAL ====================
+
+    Rectangle {
+        id: calibModalBackdrop
+        anchors.fill: parent
+        visible: opacity > 0.01
+        opacity: (backend.calibModalOpen && !win.inWelcomeMode) ? 1.0 : 0.0
+        color: Qt.rgba(0.04, 0.04, 0.08, 0.80)
+        Behavior on opacity { NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
+
+        MouseArea {
+            anchors.fill: parent
+            enabled: backend.calibModalOpen && !win.inWelcomeMode
+            onClicked: backend.closeCalibrationModal(true)
+        }
+
+        Rectangle {
+            id: calibModalDialog
+            anchors.centerIn: parent
+            width: Math.min(parent.width - 56, 860)
+            height: Math.min(parent.height - 48, calibModalInner.implicitHeight + 48)
+            radius: 18
+            color: win.cBase
+            border.width: 1.5
+            border.color: Qt.rgba(0.80, 0.65, 0.97, 0.45)
+            scale: (backend.calibModalOpen && !win.inWelcomeMode) ? 1.0 : 0.95
+            Behavior on scale { NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
+
+            // Consume clicks inside dialog so backdrop click-to-close doesn't fire inside card
+            MouseArea {
+                anchors.fill: parent
+            }
+
+            Flickable {
+                anchors.fill: parent
+                anchors.margins: 22
+                contentWidth: width
+                contentHeight: calibModalInner.implicitHeight
+                clip: true
+
+                ColumnLayout {
+                    id: calibModalInner
+                    width: parent.width
+                    spacing: 14
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 10
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 2
+                            Text {
+                                text: "✦ Guided Voice & Microphone Calibration"
+                                color: win.cText
+                                font.pixelSize: 19
+                                font.bold: true
+                            }
+                            Text {
+                                text: "Wake-word daemon is automatically paused in Setup Mode while you calibrate."
+                                color: win.cSubtext
+                                font.pixelSize: 12
+                            }
+                        }
+                        KButton {
+                            text: "✕ Close"
+                            subtle: true
+                            onClicked: backend.closeCalibrationModal(true)
+                        }
+                    }
+
+                    KSiriVoiceCalibration {
+                        Layout.fillWidth: true
+                        isModal: true
                     }
                 }
             }

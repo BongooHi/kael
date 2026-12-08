@@ -60,7 +60,7 @@
     <!-- Feature Pills -->
     <g transform="translate(0, 68)">
       <rect x="0" y="0" width="166" height="34" rx="17" fill="#28293D" stroke="#61D1FF" stroke-opacity="0.45"/>
-      <text x="83" y="22" text-anchor="middle" font-family="Inter, system-ui, sans-serif" font-size="13.5" font-weight="600" fill="#74C7EC">Gemini 3.8 Live</text>
+      <text x="83" y="22" text-anchor="middle" font-family="Inter, system-ui, sans-serif" font-size="13.5" font-weight="600" fill="#74C7EC">Gemini 4 Live</text>
 
       <rect x="180" y="0" width="176" height="34" rx="17" fill="#28293D" stroke="#CBA6F7" stroke-opacity="0.45"/>
       <text x="268" y="22" text-anchor="middle" font-family="Inter, system-ui, sans-serif" font-size="13.5" font-weight="600" fill="#CBA6F7">Offline Wake Word</text>

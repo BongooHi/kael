@@ -232,6 +232,19 @@ else
   ok "Preserved existing .env file."
 fi
 
+# Ensure notes & long-term memory live inside the single Kael folder
+mkdir -p "$INSTALL_DIR/notes"
+if [[ -d "$HOME/KaelNotes" ]]; then
+  for item in "$HOME/KaelNotes"/*; do
+    [[ -e "$item" ]] || continue
+    base="$(basename "$item")"
+    if [[ ! -e "$INSTALL_DIR/notes/$base" ]]; then
+      mv "$item" "$INSTALL_DIR/notes/$base" 2>/dev/null || true
+    fi
+  done
+  rmdir "$HOME/KaelNotes" 2>/dev/null || true
+fi
+
 # ---------- Step 5: Install CLI launchers & .desktop entry ----------
 BIN_DIR="$HOME/.local/bin"
 APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"

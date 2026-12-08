@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/BongooHi/kael/releases"><img src="https://img.shields.io/badge/release-Kael%201.0.2-CBA6F7?style=for-the-badge" alt="Release Kael 1.0.2" /></a>
+  <a href="https://github.com/BongooHi/kael/releases"><img src="https://img.shields.io/badge/release-Kael%201.1.0-CBA6F7?style=for-the-badge" alt="Release Kael 1.1.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-A6E3A1?style=for-the-badge" alt="MIT License" /></a>
   <img src="https://img.shields.io/badge/Linux-Wayland%20%2F%20PipeWire-74C7EC?style=for-the-badge&logo=linux&logoColor=white" alt="Linux Wayland PipeWire" />
   <img src="https://img.shields.io/badge/Python-3.11%2B-89B4FA?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.11+" />
@@ -22,7 +22,7 @@
 
 ---
 
-**Kael** is an always-listening, low-latency AI voice assistant built for modern Linux desktops. It pairs **offline local wake-word detection (Vosk)** with **Google's Gemini 3.8 Live API**, **native PipeWire/PulseAudio async streams**, a hardware-accelerated **OpenGL screen-edge glow HUD** with live dual captions & floating image cards, **24 safe desktop automation tools**, and a cross-desktop **Qt6 QML Settings & Onboarding App**.
+**Kael** is an always-listening, low-latency AI voice assistant built for modern Linux desktops. It pairs **offline local wake-word detection (Vosk)** with **Google's Gemini 4 Live API (Hybrid VAD)**, **native PipeWire/PulseAudio async streams**, a hardware-accelerated **OpenGL screen-edge glow HUD** with live dual captions & floating image cards, **24 safe desktop automation tools**, and a cross-desktop **Qt6 QML Settings & Guided Voice Calibration App**.
 
 > [!NOTE]
 > This project is completely made by AI, only maintained by a human so this project is expected to get frequently updated and Kael will forever be free. Any feedback is welcome!
@@ -44,8 +44,8 @@ https://github.com/user-attachments/assets/ac836aa4-a4a1-4b77-a549-70d57852e9be
 | **Offline Wake Word** | Runs locally via **Vosk** (`"Kael"`, `"Hey Kael"`, or your own custom phrases) with rolling close-mic loudness gating, confidence checks, and automatic **Setup Mode** pause while tweaking settings or testing voices. |
 | **Low-Latency Voice & Smart Barge-In** | Native `parecord` / `pacat` PipeWire streams (zero ALSA `mmap` xruns), speech-band (`350–3400 Hz`) barge-in that rejects desk/touchpad thuds, and exact real-time speaker playhead tracking. |
 | **GPU Edge-Glow HUD** | Hardware-accelerated GTK4 + OpenGL GLSL border glow with **7 live themes** (*Apple Rainbow*, *Cyber Cyan*, *Neon Sunset*, *Emerald Aurora*, *Crimson Pulse*, *Violet Nebula*, *Monochrome Ice*), animated dual word-by-word captions, floating on-screen image cards, and click-anywhere-to-dismiss. |
-| **Qt6 QML Settings & Welcome Wizard** | Cross-desktop Settings app with an animated 4-step **Welcome Setup Wizard**, live-streamed & locally cached voice previews, live microphone RMS calibration meter, theme previewer, custom personality editor with starter chips, and memory manager. |
-| **Live Screen Vision & Memory** | Captures your active workspace/screen on demand (`grim` / `spectacle` / `gnome-screenshot` / `scrot`) with automatic retry & model fallback, and persists long-term memories in `~/KaelNotes/kael_memory.json`. |
+| **Qt6 QML Settings & Voice Calibration** | Cross-desktop Settings app with an animated 5-step **Welcome Setup Wizard**, interactive **Guided Voice & Room Calibration** (auto-tuning mic gain, dynamic noise gate, Vosk confidence & Hybrid VAD), live-streamed & locally cached voice previews, theme previewer, custom personality editor, and memory manager. |
+| **Live Screen Vision & Memory** | Captures your active workspace/screen on demand (`grim` / `spectacle` / `gnome-screenshot` / `scrot`) with automatic retry & model fallback, and persists long-term memories in `notes/kael_memory.json` inside your Kael folder. |
 | **24 Safe Desktop Tools** | Launch `.desktop` apps, control volume/media/brightness/Wi-Fi/Bluetooth, manage Hyprland workspaces/windows, take screenshots, display images on screen, check weather, search the web (free DuckDuckGo), set timers, manage notes, run safe bash commands, and manage Arch packages. |
 
 ---
@@ -96,7 +96,7 @@ flowchart LR
     Mic["PipeWire Mic (parecord)"] --> Vosk["Offline Vosk Wake Word"]
     Vosk -- "'Kael' detected" --> Daemon["kael.py (Async Daemon)"]
     Hotkey["kael-wake (SIGUSR1)"] --> Daemon
-    Daemon <--> Live["Gemini 3.8 Live WebSocket"]
+    Daemon <--> Live["Gemini 4 Live WebSocket (Hybrid VAD)"]
     Daemon --> Speaker["PipeWire Speaker (pacat)"]
     Daemon --> Tools["tools.py (24 Safe Linux Tools)"]
     Daemon -- "UDP Socket" --> HUD["hud.py (GTK4 + OpenGL GLSL)"]
@@ -137,12 +137,20 @@ Bind `kael-wake` to any key shortcut on your desktop:
 
 ---
 
+## 📝 Changelog (`v1.1.0`)
+
+- **`gemini-4-live` Backend & Hybrid VAD:** Upgraded the Live API WebSocket client to `gemini-4-live` with tunable `automatic_activity_detection` (`start_of_speech_sensitivity`, `end_of_speech_sensitivity`, `prefix_padding_ms`, `silence_duration_ms`) and a fast local PipeWire energy detector that sends `audio_stream_end` immediately when you stop speaking.
+- **Guided 4-Step Voice & Microphone Calibration Wizard:** Added an interactive calibration flow in the Welcome Setup Wizard and Settings (**✦ Recalibrate Voice**) that measures 2.5s of ambient silence plus 3 guided phrases to auto-tune software mic gain, dynamic noise gate, Vosk wake confidence, and Hybrid VAD presets, complete with live trigger verification and **Reset to Defaults**.
+- **Always-On Wake-Word Disable Toggle:** Added a toggle in **Wake Word & Mic** to disable background Vosk wake-word listening for **Hotkey-Only Mode** (`kael-wake` / Settings).
+
+---
+
 ## 🔒 Configuration & Privacy
 
 - **Audio stays local in standby:** Only the offline **Vosk** model listens for your wake phrase — nothing is sent to the cloud until Kael wakes up.
 - **API Key:** Stored locally in `.env` (`chmod 600`, gitignored).
 - **Settings:** Stored in `~/.config/kael/config.json`.
-- **Notes & Memories:** Stored locally in `~/KaelNotes/`.
+- **Notes & Memories:** Stored locally in `notes/` inside your Kael folder (`notes/kael_memory.json`, gitignored).
 - **Voice Preview Cache:** Stored in `~/.cache/kael/voice_previews/`.
 - **Safe Command Guardrails:** `sudo`, `doas`, `mkfs`, `dd`, `shutdown`, `reboot`, and destructive disk/root commands are hard-blocked from voice execution.
 

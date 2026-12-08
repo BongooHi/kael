@@ -1,5 +1,7 @@
-# Secrets (NEVER commit your API key!)
+# Secrets & personal local memories/notes (NEVER commit!)
 .env
+notes/
+kael_memory.json
 
 # Python virtual environment & bytecode
 .venv/

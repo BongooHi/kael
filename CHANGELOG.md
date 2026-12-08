@@ -1,5 +1,14 @@
 # Changelog
 
+## Kael 1.1.0 (`v1.1.0`) — Gemini 4 Live, Hybrid VAD & Guided Voice Calibration
+
+### What's New
+- **`gemini-4-live` Backend & Hybrid VAD:** Upgraded the Live API WebSocket client to `gemini-4-live` while preserving `Schedar` voice, Smart Barge-In, and screen vision. Added tunable `realtime_input_config.automatic_activity_detection` plus a fast local PipeWire energy silence detector that immediately sends `audio_stream_end` when you stop speaking.
+- **Guided 4-Step Voice & Microphone Calibration Wizard:** Added an interactive calibration wizard to both the Welcome Setup Wizard and **Wake Word & Mic** settings (**✦ Recalibrate Voice**). Captures 2.5s of room silence and 3 guided phrases to auto-tune anti-clipping software mic gain, dynamic noise gate, Vosk wake-word confidence, and Hybrid VAD sensitivity presets, with live trigger verification and **Reset to Defaults**.
+- **Always-On Wake-Word Disable Toggle:** Added a toggle in **Wake Word & Mic** to turn off background Vosk listening for Hotkey-Only Mode (`kael-wake` or Settings).
+
+---
+
 ## Kael 1.0.2 (`v1.0.2`) — Stability & Language Update
 
 ### What's New

@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Kael — Always-listening AI voice assistant for Arch Linux (Hyprland + PipeWire).
 
-Uses local offline Vosk wake-word detection ('Kael' / 'Hey Kael') + Gemini 3.8 Live API
-for low-latency voice conversation, follow-ups, screen vision, and safe Arch system control.
+Uses local offline Vosk wake-word detection ('Kael' / 'Hey Kael') + Gemini 4 Live API
+with Hybrid VAD for ultra-low-latency voice conversation, follow-ups, screen vision,
+and safe Arch system control.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+from collections import deque
 import json
 import os
 import signal
@@ -31,17 +33,38 @@ from google.genai import types
 
 from audio import (
     AudioIO,
+    INPUT_SAMPLE_RATE,
     InterruptiblePlayer,
     LIVE_INPUT_CHUNK,
     SLEEP_CHIME,
     TIMER_CHIME,
     WAKE_CHIME,
+    apply_mic_gain,
+    voice_energy_rms,
 )
-from config import build_system_prompt, get_api_key, load_config
+from config import LIVE_MODEL, build_system_prompt, get_api_key, load_config
 from tools import TOOL_DECLARATIONS, execute_tool, load_memories
 from wakeword import KaelWakeWordListener
 
-MODEL_NAME = "gemini-3.8-live"
+MODEL_NAME = LIVE_MODEL
+
+
+def _map_start_sensitivity(val: str) -> types.StartSensitivity:
+    v = str(val or "HIGH").strip().upper()
+    if v == "LOW":
+        return types.StartSensitivity.START_SENSITIVITY_LOW
+    if v == "HIGH":
+        return types.StartSensitivity.START_SENSITIVITY_HIGH
+    return types.StartSensitivity.START_SENSITIVITY_UNSPECIFIED
+
+
+def _map_end_sensitivity(val: str) -> types.EndSensitivity:
+    v = str(val or "HIGH").strip().upper()
+    if v == "LOW":
+        return types.EndSensitivity.END_SENSITIVITY_LOW
+    if v == "HIGH":
+        return types.EndSensitivity.END_SENSITIVITY_HIGH
+    return types.EndSensitivity.END_SENSITIVITY_UNSPECIFIED
 
 
 def _notify(title: str, body: str) -> None:
@@ -195,34 +218,46 @@ class KaelDaemon:
             http_options={"api_version": "v1beta"},
         )
         self.voice = voice
+        self.live_model = str(self._cfg.get("live_model") or MODEL_NAME)
         self.idle_timeout = idle_timeout
         self.use_wakeword = use_wakeword
         self.echo_guard = echo_guard
         self.voice_fx = float(self._cfg.get("voice_fx", 0.0))
         self.barge_in_threshold = float(self._cfg.get("barge_in_threshold", 0.32))
         self.enable_google_search = bool(self._cfg.get("google_search", False))
+        self.mic_gain = float(self._cfg.get("mic_gain", 1.0))
+        self.ambient_noise_rms = float(self._cfg.get("ambient_noise_rms", 65))
+        self.noise_gate_rms = float(self._cfg.get("noise_gate_rms", 180))
+        self.hybrid_vad_enabled = bool(self._cfg.get("hybrid_vad_enabled", True))
+        self.local_silence_ms = int(self._cfg.get("local_silence_ms", 260))
+        self.vad_start_sensitivity = str(self._cfg.get("vad_start_sensitivity", "HIGH"))
+        self.vad_end_sensitivity = str(self._cfg.get("vad_end_sensitivity", "HIGH"))
+        self.vad_prefix_padding_ms = int(self._cfg.get("vad_prefix_padding_ms", 30))
+        self.vad_silence_duration_ms = int(self._cfg.get("vad_silence_duration_ms", 200))
         self.audio_io = AudioIO()
         self.hud = HudClient()
 
+        self.wake_word_enabled = bool(self._cfg.get("wake_word_enabled", True))
         custom_words = [
             w.strip()
             for w in str(self._cfg.get("wake_words", "")).split(",")
             if w.strip()
         ]
-        if not use_wakeword:
+        if not use_wakeword or not self.wake_word_enabled:
             self.wakeword = None
         else:
             keywords = custom_words or ["kale", "kael", "hey kale", "hey kael"]
             min_conf = (
                 wake_confidence
                 if wake_confidence is not None
-                else float(self._cfg.get("wake_confidence", 0.70))
+                else float(self._cfg.get("wake_confidence", 0.78))
             )
-            min_rms = float(self._cfg.get("wake_min_rms", 220))
+            min_rms = float(self._cfg.get("wake_min_rms", 320))
             self.wakeword = KaelWakeWordListener(
                 keywords=keywords,
                 min_confidence=min_conf,
                 min_rms=min_rms,
+                mic_gain=self.mic_gain,
             )
 
         self.hotkey_trigger = asyncio.Event()
@@ -230,7 +265,7 @@ class KaelDaemon:
         self.stop_event = asyncio.Event()
 
     def _build_live_config(self) -> types.LiveConnectConfig:
-        # Reload config & API key on every wake-up so persona/voice/slider tweaks apply immediately
+        # Reload config & API key on every wake-up so persona/voice/VAD/gain tweaks apply immediately
         self._cfg = load_config()
         latest_key = get_api_key()
         if latest_key and latest_key != self._api_key:
@@ -239,12 +274,30 @@ class KaelDaemon:
                 api_key=latest_key,
                 http_options={"api_version": "v1beta"},
             )
+        self.live_model = str(self._cfg.get("live_model") or MODEL_NAME)
         self.voice = str(self._cfg.get("voice", self.voice))
         self.voice_fx = float(self._cfg.get("voice_fx", self.voice_fx))
         self.idle_timeout = float(self._cfg.get("idle_timeout", self.idle_timeout))
         self.echo_guard = bool(self._cfg.get("echo_guard", self.echo_guard))
         self.barge_in_threshold = float(self._cfg.get("barge_in_threshold", self.barge_in_threshold))
         self.enable_google_search = bool(self._cfg.get("google_search", self.enable_google_search))
+        self.mic_gain = float(self._cfg.get("mic_gain", self.mic_gain))
+        self.ambient_noise_rms = float(self._cfg.get("ambient_noise_rms", self.ambient_noise_rms))
+        self.noise_gate_rms = float(self._cfg.get("noise_gate_rms", self.noise_gate_rms))
+        self.hybrid_vad_enabled = bool(self._cfg.get("hybrid_vad_enabled", self.hybrid_vad_enabled))
+        self.local_silence_ms = int(self._cfg.get("local_silence_ms", self.local_silence_ms))
+        self.vad_start_sensitivity = str(
+            self._cfg.get("vad_start_sensitivity", self.vad_start_sensitivity)
+        )
+        self.vad_end_sensitivity = str(
+            self._cfg.get("vad_end_sensitivity", self.vad_end_sensitivity)
+        )
+        self.vad_prefix_padding_ms = int(
+            self._cfg.get("vad_prefix_padding_ms", self.vad_prefix_padding_ms)
+        )
+        self.vad_silence_duration_ms = int(
+            self._cfg.get("vad_silence_duration_ms", self.vad_silence_duration_ms)
+        )
 
         tools_list: list[types.Tool] = [
             types.Tool(function_declarations=TOOL_DECLARATIONS),
@@ -264,6 +317,19 @@ class KaelDaemon:
                     )
                 )
             ),
+            realtime_input_config=types.RealtimeInputConfig(
+                automatic_activity_detection=types.AutomaticActivityDetection(
+                    disabled=False,
+                    start_of_speech_sensitivity=_map_start_sensitivity(
+                        self.vad_start_sensitivity
+                    ),
+                    end_of_speech_sensitivity=_map_end_sensitivity(
+                        self.vad_end_sensitivity
+                    ),
+                    prefix_padding_ms=self.vad_prefix_padding_ms,
+                    silence_duration_ms=self.vad_silence_duration_ms,
+                )
+            ),
             input_audio_transcription=types.AudioTranscriptionConfig(),
             output_audio_transcription=types.AudioTranscriptionConfig(),
             system_instruction=types.Content(
@@ -273,8 +339,10 @@ class KaelDaemon:
         )
 
     async def _run_live_session(self) -> None:
-        """Open a Gemini 3.8 Live voice session with follow-ups and tool calling."""
-        print("\n[Kael] Awake — listening (speak naturally; follow-ups supported)...")
+        """Open a Gemini 4 Live voice session with Hybrid VAD, follow-ups, and tool calling."""
+        print(
+            f"\n[Kael] Awake ({self.live_model}, Hybrid VAD={'ON' if self.hybrid_vad_enabled else 'OFF'}) — listening..."
+        )
         self.hotkey_trigger.clear()
         self.dismiss_trigger.clear()
         self.hud.send(state="listening", label="Listening", subtitle="", level=0.3)
@@ -343,8 +411,9 @@ class KaelDaemon:
 
         async def _connect_and_interact() -> None:
             nonlocal mic_stream, dismissed_by_user, spoke_this_turn, active_tool_calls
+            main_loop = asyncio.get_running_loop()
             async with self.client.aio.live.connect(
-                model=MODEL_NAME, config=config
+                model=self.live_model, config=config
             ) as session:
                 # Finish wake chime before streaming mic so the chime doesn't echo into Gemini
                 try:
@@ -363,18 +432,50 @@ class KaelDaemon:
                 mark_activity()
                 silence_chunk = b"\x00" * (LIVE_INPUT_CHUNK * 2)
 
+                def on_send_screen_frame(jpg_bytes: bytes) -> None:
+                    """Stream captured desktop JPEG frame directly into the Gemini 4 Live context."""
+                    if not jpg_bytes or sleep_requested.is_set() or self.stop_event.is_set():
+                        return
+
+                    async def _push_frame() -> None:
+                        try:
+                            await session.send_realtime_input(
+                                video=types.Blob(data=jpg_bytes, mime_type="image/jpeg")
+                            )
+                        except Exception:
+                            pass
+
+                    main_loop.call_soon_threadsafe(lambda: track_task(_push_frame()))
+
                 async def send_mic_loop() -> None:
                     barge_in_frames = 0
                     barge_in_active = False
 
+                    # Hybrid VAD local energy/RMS silence detector state
+                    # Keeps a 2-chunk (128ms) rolling pre-roll so follow-up utterances
+                    # preserve >30ms prefix padding with zero first-syllable clipping.
+                    pre_roll: deque[bytes] = deque(maxlen=2)
+                    vad_speech_active = False
+                    vad_onset_frames = 0
+                    vad_silence_start: float | None = None
+                    vad_stream_paused = False
+                    vad_thinking_until = 0.0
+                    onset_gate = max(35.0, self.noise_gate_rms)
+                    tail_gate = max(self.ambient_noise_rms * 1.35, onset_gate * 0.72)
+
                     while not sleep_requested.is_set() and not self.stop_event.is_set():
                         assert mic_stream is not None
                         try:
-                            data = await mic_stream.read_chunk()
+                            raw = await mic_stream.read_chunk()
                         except OSError:
                             await mic_stream.restart()
+                            pre_roll.clear()
+                            vad_speech_active = False
+                            vad_onset_frames = 0
+                            vad_silence_start = None
                             continue
 
+                        data = apply_mic_gain(raw, self.mic_gain)
                         level = _pcm_level(data)
 
                         # Echo guard with Smart Barge-In:
@@ -382,12 +483,25 @@ class KaelDaemon:
                         # so touchpad taps / chassis thuds never cut Kael off.
                         if self.echo_guard and player.is_speaking(tail_seconds=0.35):
                             if not barge_in_active:
+                                pre_roll.append(data)
                                 voice_level = _speech_barge_in_level(data)
                                 if voice_level >= self.barge_in_threshold:
                                     barge_in_frames += 1
                                     if barge_in_frames >= 5:
                                         barge_in_active = True
+                                        vad_stream_paused = False
+                                        vad_speech_active = True
+                                        vad_onset_frames = 2
+                                        vad_silence_start = None
                                         player.clear()
+                                        for pr_chunk in pre_roll:
+                                            await session.send_realtime_input(
+                                                audio=types.Blob(
+                                                    data=pr_chunk,
+                                                    mime_type="audio/pcm;rate=16000",
+                                                )
+                                            )
+                                        pre_roll.clear()
                                         self.hud.send(
                                             state="listening",
                                             label="Listening",
@@ -398,24 +512,101 @@ class KaelDaemon:
                                     barge_in_frames = 0
 
                             if not barge_in_active:
-                                await session.send_realtime_input(
-                                    audio=types.Blob(
-                                        data=silence_chunk,
-                                        mime_type="audio/pcm;rate=16000",
+                                vad_speech_active = False
+                                vad_onset_frames = 0
+                                vad_silence_start = None
+                                if not vad_stream_paused:
+                                    await session.send_realtime_input(
+                                        audio=types.Blob(
+                                            data=silence_chunk,
+                                            mime_type="audio/pcm;rate=16000",
+                                        )
                                     )
-                                )
                                 continue
                         else:
                             barge_in_frames = 0
                             barge_in_active = False
 
+                        if not self.hybrid_vad_enabled:
+                            await session.send_realtime_input(
+                                audio=types.Blob(data=data, mime_type="audio/pcm;rate=16000")
+                            )
+                            if active_tool_calls > 0:
+                                self.hud.send(level=level)
+                            elif not player.is_speaking(tail_seconds=0.1):
+                                self.hud.send(state="listening", label="Listening", level=level)
+                            continue
+
+                        # Hybrid VAD: Server handles start-of-speech + prefix padding;
+                        # local PipeWire energy detector immediately fires audio_stream_end on silence.
+                        now = time.monotonic()
+                        energy = voice_energy_rms(data, INPUT_SAMPLE_RATE)
+
+                        if energy >= onset_gate:
+                            mark_activity()
+                            vad_onset_frames += 1
+                            vad_silence_start = None
+                            if vad_onset_frames >= 2:
+                                vad_speech_active = True
+                        elif energy >= tail_gate:
+                            if vad_speech_active:
+                                vad_silence_start = None
+                                mark_activity()
+                        else:
+                            vad_onset_frames = 0
+                            if vad_speech_active and vad_silence_start is None:
+                                vad_silence_start = now
+
+                        if vad_stream_paused:
+                            if energy >= tail_gate:
+                                # User started a follow-up utterance — flush 128ms pre-roll first
+                                vad_stream_paused = False
+                                vad_thinking_until = 0.0
+                                for pr_chunk in pre_roll:
+                                    await session.send_realtime_input(
+                                        audio=types.Blob(
+                                            data=pr_chunk,
+                                            mime_type="audio/pcm;rate=16000",
+                                        )
+                                    )
+                                pre_roll.clear()
+                            else:
+                                pre_roll.append(data)
+                                if (
+                                    active_tool_calls == 0
+                                    and not player.is_speaking(tail_seconds=0.15)
+                                    and now >= vad_thinking_until
+                                ):
+                                    self.hud.send(
+                                        state="listening",
+                                        label="Listening",
+                                        level=min(0.15, level),
+                                    )
+                                continue
+
                         await session.send_realtime_input(
                             audio=types.Blob(data=data, mime_type="audio/pcm;rate=16000")
                         )
+
+                        if vad_speech_active and vad_silence_start is not None:
+                            elapsed_silence_ms = (now - vad_silence_start) * 1000.0
+                            if elapsed_silence_ms >= self.local_silence_ms:
+                                await session.send_realtime_input(audio_stream_end=True)
+                                vad_speech_active = False
+                                vad_onset_frames = 0
+                                vad_silence_start = None
+                                vad_stream_paused = True
+                                vad_thinking_until = now + 2.2
+                                pre_roll.clear()
+                                mark_activity()
+                                if active_tool_calls == 0 and not player.is_speaking(tail_seconds=0.1):
+                                    self.hud.send(state="thinking", label="Responding...", level=0.22)
+                                continue
+
                         if active_tool_calls > 0:
                             # Keep "thinking" HUD state & tool label intact while tool runs
                             self.hud.send(level=level)
-                        else:
+                        elif not player.is_speaking(tail_seconds=0.1):
                             self.hud.send(state="listening", label="Listening", level=level)
 
                 async def idle_watchdog() -> None:
@@ -456,6 +647,7 @@ class KaelDaemon:
                                 on_sleep=on_sleep,
                                 on_timer_ring=on_timer_ring,
                                 on_show_image=on_show_image,
+                                on_send_screen=on_send_screen_frame,
                             )
                         except Exception as exc:
                             result = {"ok": False, "error": f"Tool execution error: {exc}"}
@@ -657,8 +849,27 @@ class KaelDaemon:
                 await self._run_live_session()
                 return
 
-            assert self.wakeword is not None
             self.hud.send(state="standby", level=0.0, subtitle="")
+            if not self.wake_word_enabled or self.wakeword is None:
+                print("[Kael] Ready in hotkey-only mode (voice wake word disabled). Send SIGUSR1 or click Wake Kael to start.")
+                _notify("Kael Ready", "Voice wake word is off — use hotkey or Settings to wake.")
+                while not self.stop_event.is_set():
+                    hk_task = asyncio.create_task(self.hotkey_trigger.wait())
+                    st_task = asyncio.create_task(self.stop_event.wait())
+                    done, pending = await asyncio.wait(
+                        {hk_task, st_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for t in pending:
+                        t.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+                    if self.stop_event.is_set():
+                        break
+                    self.hotkey_trigger.clear()
+                    print("\n[Kael] Triggered via hotkey!")
+                    await self._run_live_session()
+                return
+
             wake_desc = ", ".join(self.wakeword.keywords[:2])
             print(f"[Kael] Ready! Say '{wake_desc}' (or send SIGUSR1 via hotkey) to wake me.")
             _notify("Kael Ready", f"Say '{wake_desc}' anytime.")
@@ -703,7 +914,7 @@ def main() -> None:
     parser.add_argument(
         "--threshold",
         type=float,
-        default=float(cfg.get("wake_confidence", 0.70)),
+        default=float(cfg.get("wake_confidence", 0.78)),
         help="Wake-word confidence threshold (0.0-1.0)",
     )
     parser.add_argument(

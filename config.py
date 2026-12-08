@@ -18,7 +18,7 @@ CONFIG_FILE = CONFIG_DIR / "config.json"
 
 # App metadata (shown in Kael Settings -> About)
 APP_NAME = "Kael"
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.1.0"
 APP_AUTHOR = "Gemini"
 APP_MAINTAINER = "BongooHi"
 APP_LICENSE = "MIT License"
@@ -231,9 +231,15 @@ HUD_THEMES: dict[str, dict[str, Any]] = {
 }
 
 
+LIVE_MODEL = "gemini-4-live"
+VAD_SENSITIVITY_OPTIONS: tuple[str, ...] = ("HIGH", "LOW")
+
+
 def default_config() -> dict[str, Any]:
     return {
         "onboarding_completed": False,
+        "voice_calibrated": False,
+        "live_model": LIVE_MODEL,
         "assistant_name": "Kael",
         "voice": "Schedar",
         "voice_fx": 0.0,
@@ -242,9 +248,21 @@ def default_config() -> dict[str, Any]:
         "allow_swearing": True,
         "comply_roleplay": True,
         "custom_instructions": "",
+        "wake_word_enabled": True,
         "wake_words": "kale,kael,hey kale,hey kael",
-        "wake_confidence": 0.70,
-        "wake_min_rms": 220,
+        "wake_confidence": 0.78,
+        "wake_min_rms": 320,
+        "mic_gain": 1.0,
+        "ambient_noise_rms": 65,
+        "speech_rms_avg": 650,
+        "speech_rms_peak": 1400,
+        "noise_gate_rms": 180,
+        "hybrid_vad_enabled": True,
+        "local_silence_ms": 260,
+        "vad_start_sensitivity": "HIGH",
+        "vad_end_sensitivity": "HIGH",
+        "vad_prefix_padding_ms": 30,
+        "vad_silence_duration_ms": 200,
         "idle_timeout": 18,
         "echo_guard": True,
         "barge_in_threshold": 0.32,
@@ -330,6 +348,37 @@ def load_config() -> dict[str, Any]:
             cfg["wake_min_rms"] = int(float(env["KAEL_WAKE_MIN_RMS"]))
         except ValueError:
             pass
+    if env.get("KAEL_MIC_GAIN"):
+        try:
+            cfg["mic_gain"] = float(env["KAEL_MIC_GAIN"])
+        except ValueError:
+            pass
+    if env.get("KAEL_NOISE_GATE_RMS"):
+        try:
+            cfg["noise_gate_rms"] = int(float(env["KAEL_NOISE_GATE_RMS"]))
+        except ValueError:
+            pass
+    if env.get("KAEL_HYBRID_VAD"):
+        cfg["hybrid_vad_enabled"] = env["KAEL_HYBRID_VAD"].lower() in ("1", "true", "yes", "on")
+    if env.get("KAEL_LOCAL_SILENCE_MS"):
+        try:
+            cfg["local_silence_ms"] = int(float(env["KAEL_LOCAL_SILENCE_MS"]))
+        except ValueError:
+            pass
+    if env.get("KAEL_VAD_START_SENSITIVITY"):
+        cfg["vad_start_sensitivity"] = env["KAEL_VAD_START_SENSITIVITY"].strip().upper()
+    if env.get("KAEL_VAD_END_SENSITIVITY"):
+        cfg["vad_end_sensitivity"] = env["KAEL_VAD_END_SENSITIVITY"].strip().upper()
+    if env.get("KAEL_VAD_PREFIX_PADDING_MS"):
+        try:
+            cfg["vad_prefix_padding_ms"] = int(float(env["KAEL_VAD_PREFIX_PADDING_MS"]))
+        except ValueError:
+            pass
+    if env.get("KAEL_VAD_SILENCE_DURATION_MS"):
+        try:
+            cfg["vad_silence_duration_ms"] = int(float(env["KAEL_VAD_SILENCE_DURATION_MS"]))
+        except ValueError:
+            pass
     if env.get("KAEL_IDLE_TIMEOUT"):
         try:
             cfg["idle_timeout"] = int(float(env["KAEL_IDLE_TIMEOUT"]))
@@ -363,13 +412,35 @@ def load_config() -> dict[str, Any]:
         cfg["hud_theme"] = "apple_rainbow"
     if cfg["persona_preset"] not in PERSONA_PRESETS:
         cfg["persona_preset"] = "snarky"
+    # Upgrade legacy saved model identifiers cleanly to gemini-4-live
+    raw_model = str(cfg.get("live_model") or LIVE_MODEL).strip()
+    if not raw_model or "3.8" in raw_model or "3.1" in raw_model or "2.5" in raw_model or "2.0" in raw_model:
+        cfg["live_model"] = LIVE_MODEL
+    else:
+        cfg["live_model"] = raw_model
+
+    cfg["voice_calibrated"] = bool(cfg.get("voice_calibrated", False))
     cfg["hud_glow_intensity"] = _safe_float(cfg.get("hud_glow_intensity"), 1.0, 0.4, 1.8)
     cfg["hud_glow_speed"] = _safe_float(cfg.get("hud_glow_speed"), 1.0, 0.4, 2.2)
     cfg["hud_caption_scale"] = _safe_float(cfg.get("hud_caption_scale"), 1.0, 0.8, 1.4)
     cfg["hud_image_duration"] = _safe_int(cfg.get("hud_image_duration"), 14, 5, 30)
     cfg["voice_fx"] = _safe_float(cfg.get("voice_fx"), 0.0, 0.0, 1.0)
-    cfg["wake_confidence"] = _safe_float(cfg.get("wake_confidence"), 0.70, 0.25, 0.95)
-    cfg["wake_min_rms"] = _safe_int(cfg.get("wake_min_rms"), 220, 40, 1200)
+    cfg["wake_word_enabled"] = bool(cfg.get("wake_word_enabled", True))
+    cfg["wake_confidence"] = _safe_float(cfg.get("wake_confidence"), 0.78, 0.25, 0.95)
+    cfg["wake_min_rms"] = _safe_int(cfg.get("wake_min_rms"), 320, 40, 1500)
+    cfg["mic_gain"] = _safe_float(cfg.get("mic_gain"), 1.0, 0.25, 4.0)
+    cfg["ambient_noise_rms"] = _safe_int(cfg.get("ambient_noise_rms"), 65, 5, 1200)
+    cfg["speech_rms_avg"] = _safe_int(cfg.get("speech_rms_avg"), 650, 80, 12000)
+    cfg["speech_rms_peak"] = _safe_int(cfg.get("speech_rms_peak"), 1400, 100, 32767)
+    cfg["noise_gate_rms"] = _safe_int(cfg.get("noise_gate_rms"), 180, 25, 2000)
+    cfg["hybrid_vad_enabled"] = bool(cfg.get("hybrid_vad_enabled", True))
+    cfg["local_silence_ms"] = _safe_int(cfg.get("local_silence_ms"), 260, 120, 1200)
+    start_sens = str(cfg.get("vad_start_sensitivity", "HIGH")).strip().upper()
+    cfg["vad_start_sensitivity"] = start_sens if start_sens in VAD_SENSITIVITY_OPTIONS else "HIGH"
+    end_sens = str(cfg.get("vad_end_sensitivity", "HIGH")).strip().upper()
+    cfg["vad_end_sensitivity"] = end_sens if end_sens in VAD_SENSITIVITY_OPTIONS else "HIGH"
+    cfg["vad_prefix_padding_ms"] = _safe_int(cfg.get("vad_prefix_padding_ms"), 30, 0, 300)
+    cfg["vad_silence_duration_ms"] = _safe_int(cfg.get("vad_silence_duration_ms"), 200, 100, 1500)
     cfg["idle_timeout"] = _safe_int(cfg.get("idle_timeout"), 18, 8, 120)
     cfg["barge_in_threshold"] = _safe_float(cfg.get("barge_in_threshold"), 0.32, 0.12, 0.75)
     return cfg
@@ -380,6 +451,9 @@ def save_config(cfg: dict[str, Any], api_key: str | None = None) -> dict[str, An
     merged = load_config()
     merged.update(cfg)
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    CONFIG_FILE.write_text(json.dumps(merged, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    # Re-sanitize via load_config so clamped values are guaranteed consistent
+    merged = load_config()
     CONFIG_FILE.write_text(json.dumps(merged, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     # Sync overlapping keys into .env so CLI / manual inspection stays consistent
@@ -392,6 +466,14 @@ def save_config(cfg: dict[str, Any], api_key: str | None = None) -> dict[str, An
     env["KAEL_WAKE_WORDS"] = str(merged["wake_words"])
     env["KAEL_WAKE_CONFIDENCE"] = f"{float(merged['wake_confidence']):.2f}"
     env["KAEL_WAKE_MIN_RMS"] = str(int(merged["wake_min_rms"]))
+    env["KAEL_MIC_GAIN"] = f"{float(merged['mic_gain']):.2f}"
+    env["KAEL_NOISE_GATE_RMS"] = str(int(merged["noise_gate_rms"]))
+    env["KAEL_HYBRID_VAD"] = "true" if merged.get("hybrid_vad_enabled", True) else "false"
+    env["KAEL_LOCAL_SILENCE_MS"] = str(int(merged["local_silence_ms"]))
+    env["KAEL_VAD_START_SENSITIVITY"] = str(merged["vad_start_sensitivity"])
+    env["KAEL_VAD_END_SENSITIVITY"] = str(merged["vad_end_sensitivity"])
+    env["KAEL_VAD_PREFIX_PADDING_MS"] = str(int(merged["vad_prefix_padding_ms"]))
+    env["KAEL_VAD_SILENCE_DURATION_MS"] = str(int(merged["vad_silence_duration_ms"]))
     env["KAEL_IDLE_TIMEOUT"] = str(int(merged["idle_timeout"]))
     env["KAEL_GOOGLE_SEARCH"] = "true" if merged.get("google_search") else "false"
     _write_env_map(env)
@@ -451,7 +533,7 @@ def build_system_prompt(cfg: dict[str, Any], memories: list[str] | None = None) 
         lines = [
             f"- Your name is {name} (version {APP_VERSION}).",
             lang_line,
-            f"- If asked what model or tech you're running on, you can casually mention you're {name} {APP_VERSION}, powered by Google's Gemini 3.8 Live API with local offline Vosk wake-word detection on Linux.",
+            f"- If asked what model or tech you're running on, you can casually mention you're {name} {APP_VERSION}, powered by Google's Gemini 4 Live API with Hybrid VAD and local offline Vosk wake-word detection on Linux.",
             f"- {preset['tone']}",
         ]
         if allow_swearing:

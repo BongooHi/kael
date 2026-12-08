@@ -62,6 +62,78 @@ SLEEP_CHIME = _synth_tone([(659.25, 0.10), (440.0, 0.17)], volume=0.45)  # E5 ->
 TIMER_CHIME = _synth_tone(
     [(880.0, 0.14), (0.0, 0.06), (880.0, 0.14), (1174.66, 0.24)], volume=0.65
 )
+CALIB_STEP_CHIME = _synth_tone([(783.99, 0.08), (1046.50, 0.13)], volume=0.38)  # G5 -> C6
+CALIB_DONE_CHIME = _synth_tone(
+    [(659.25, 0.08), (880.0, 0.09), (1318.51, 0.18)], volume=0.44
+)  # E5 -> A5 -> E6
+
+
+def apply_mic_gain(pcm_bytes: bytes, gain: float = 1.0) -> bytes:
+    """Apply software mic input gain with smooth soft-knee peak limiting to prevent clipping."""
+    if not pcm_bytes or len(pcm_bytes) < 2 or abs(gain - 1.0) < 0.01:
+        return pcm_bytes
+    g = max(0.20, min(4.50, float(gain)))
+    arr = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32)
+    if arr.size == 0:
+        return pcm_bytes
+    scaled = arr * g
+    # Soft-knee limiter above 27,500 (~-1.5 dBFS) prevents harsh digital clipping on loud transients
+    knee = 27500.0
+    headroom = 5267.0
+    abs_s = np.abs(scaled)
+    over = abs_s > knee
+    if np.any(over):
+        scaled[over] = np.sign(scaled[over]) * (
+            knee + headroom * np.tanh((abs_s[over] - knee) / headroom)
+        )
+    return np.clip(scaled, -32768.0, 32767.0).astype(np.int16).tobytes()
+
+
+def pcm_rms(pcm_bytes: bytes) -> float:
+    """Compute DC-removed broadband 16-bit PCM RMS (0..32768)."""
+    if not pcm_bytes or len(pcm_bytes) < 4:
+        return 0.0
+    arr = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32)
+    if arr.size == 0:
+        return 0.0
+    arr = arr - float(np.mean(arr))
+    return float(np.sqrt(np.mean(arr * arr)))
+
+
+def pcm_peak(pcm_bytes: bytes) -> int:
+    """Return peak absolute 16-bit PCM sample amplitude (0..32768)."""
+    if not pcm_bytes or len(pcm_bytes) < 2:
+        return 0
+    arr = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.int32)
+    if arr.size == 0:
+        return 0
+    return int(np.max(np.abs(arr)))
+
+
+def voice_energy_rms(pcm_bytes: bytes, sample_rate: int = INPUT_SAMPLE_RATE) -> float:
+    """Compute 160-6800 Hz voice-band RMS for fast Hybrid VAD speech/silence detection.
+
+    Rejects DC offset, 50/60 Hz mains hum, and <160 Hz desk/fan rumble while preserving
+    both low vocal fundamentals and high-frequency trailing sibilants ('s', 't', 'sh').
+    """
+    if not pcm_bytes or len(pcm_bytes) < 128:
+        return 0.0
+    arr = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32)
+    n = arr.size
+    if n < 64:
+        return 0.0
+    arr = arr - float(np.mean(arr))
+    spec = np.abs(np.fft.rfft(arr)) ** 2
+    total_power = float(np.sum(spec))
+    if total_power <= 1e-6:
+        return 0.0
+    freqs = np.fft.rfftfreq(n, d=1.0 / sample_rate)
+    voice_mask = (freqs >= 160.0) & (freqs <= 6800.0)
+    voice_power = float(np.sum(spec[voice_mask]))
+    # Reject pure sub-bass thuds (desk bumps / chassis taps where <25% energy is above 160 Hz)
+    if (voice_power / total_power) < 0.25:
+        return 0.0
+    return float(np.sqrt((2.0 * voice_power) / (n * n)))
 
 
 async def _terminate_proc(proc: asyncio.subprocess.Process | None) -> None:

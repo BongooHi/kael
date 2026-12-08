@@ -21,11 +21,59 @@ from urllib.parse import quote_plus
 import requests
 from google.genai import types
 
-NOTES_DIR = Path.home() / "KaelNotes"
+PROJECT_DIR = Path(__file__).resolve().parent
+NOTES_DIR = PROJECT_DIR / "notes"
 MEMORY_FILE = NOTES_DIR / "kael_memory.json"
+_LEGACY_NOTES_DIR = Path.home() / "KaelNotes"
 _VISION_CLIENT: Any = None
 _VISION_API_KEY: str = ""
 _ACTIVE_TIMERS: set[asyncio.Task[Any]] = set()
+
+
+def _migrate_legacy_notes() -> None:
+    """One-time migration from legacy ~/KaelNotes into <project>/notes/."""
+    if not _LEGACY_NOTES_DIR.is_dir():
+        return
+    try:
+        NOTES_DIR.mkdir(parents=True, exist_ok=True)
+        legacy_mem = _LEGACY_NOTES_DIR / "kael_memory.json"
+        if legacy_mem.is_file():
+            try:
+                old_items = json.loads(legacy_mem.read_text(encoding="utf-8"))
+            except Exception:
+                old_items = []
+            if isinstance(old_items, list) and old_items:
+                cur_items: list[str] = []
+                if MEMORY_FILE.is_file():
+                    try:
+                        loaded = json.loads(MEMORY_FILE.read_text(encoding="utf-8"))
+                        if isinstance(loaded, list):
+                            cur_items = [str(x) for x in loaded if str(x).strip()]
+                    except Exception:
+                        pass
+                merged = list(cur_items)
+                for item in old_items:
+                    s = str(item).strip()
+                    if s and s not in merged:
+                        merged.append(s)
+                MEMORY_FILE.write_text(
+                    json.dumps(merged[-50:], indent=2, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+            legacy_mem.unlink(missing_ok=True)
+
+        for item in list(_LEGACY_NOTES_DIR.iterdir()):
+            dest = NOTES_DIR / item.name
+            if item.is_file() and not dest.exists():
+                shutil.move(str(item), str(dest))
+
+        if not any(_LEGACY_NOTES_DIR.iterdir()):
+            _LEGACY_NOTES_DIR.rmdir()
+    except OSError:
+        pass
+
+
+_migrate_legacy_notes()
 
 
 def load_memories() -> list[str]:
@@ -297,6 +345,16 @@ def _norm(text: str) -> str:
 
 
 def _launch_detached(cmd: list[str]) -> None:
+    """Launch a desktop app outside kael.service's systemd cgroup so restarting Kael never kills it."""
+    if shutil.which("systemd-run") and os.environ.get("XDG_RUNTIME_DIR"):
+        res = subprocess.run(
+            ["systemd-run", "--user", "--quiet", "--collect", "--", *cmd],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        if res.returncode == 0:
+            return
     subprocess.Popen(
         cmd,
         stdout=subprocess.DEVNULL,
@@ -360,12 +418,7 @@ def _open_url(url: str) -> dict[str, Any]:
     url = url.strip()
     if not (url.startswith("http://") or url.startswith("https://")):
         url = "https://" + url
-    subprocess.Popen(
-        ["xdg-open", url],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    _launch_detached(["xdg-open", url])
     return {"ok": True, "result": f"Opened {url} in browser"}
 
 
@@ -557,7 +610,7 @@ def _find_or_read_files(action: str, query: str) -> dict[str, Any]:
     blocked = {".ssh", ".gnupg", ".env", ".aws", ".kube"}
     if action == "search":
         q = query.strip().lower()
-        roots = [home / d for d in ("Documents", "Downloads", "Desktop", "Pictures", "KaelNotes")]
+        roots = [home / d for d in ("Documents", "Downloads", "Desktop", "Pictures")] + [NOTES_DIR]
         hits: list[str] = []
         scanned = 0
         for r in roots:
@@ -570,7 +623,10 @@ def _find_or_read_files(action: str, query: str) -> dict[str, Any]:
                 if any(part in blocked for part in p.parts):
                     continue
                 if q in p.name.lower():
-                    hits.append(str(p.relative_to(home)))
+                    try:
+                        hits.append(str(p.relative_to(home)))
+                    except ValueError:
+                        hits.append(str(p))
                     if len(hits) >= 15:
                         break
         return {"ok": True, "matches": hits}
@@ -580,8 +636,8 @@ def _find_or_read_files(action: str, query: str) -> dict[str, Any]:
             target = home / target
         try:
             resolved = target.resolve()
-            if not resolved.is_relative_to(home):
-                return {"ok": False, "error": "Can only read files inside your home directory."}
+            if not (resolved.is_relative_to(home) or resolved.is_relative_to(NOTES_DIR.resolve())):
+                return {"ok": False, "error": "Can only read files inside your home or Kael notes directory."}
             if any(part in blocked for part in resolved.parts) or resolved.name.startswith(".env"):
                 return {"ok": False, "error": "Access to sensitive files is blocked."}
             if not resolved.is_file():
@@ -759,11 +815,19 @@ def _get_vision_client(api_key: str) -> Any:
     return _VISION_CLIENT
 
 
-def _analyze_screen(question: str = "") -> dict[str, Any]:
+def _analyze_screen(
+    question: str = "",
+    on_send_screen: Callable[[bytes], Any] | None = None,
+) -> dict[str, Any]:
     """Capture the current desktop screen and analyze it accurately with Gemini vision + fallback."""
     jpg = _capture_screen_jpeg()
     if not jpg:
         return {"ok": False, "error": "Failed to capture screen."}
+    if on_send_screen is not None:
+        try:
+            on_send_screen(jpg)
+        except Exception:
+            pass
 
     from config import get_api_key
 
@@ -818,12 +882,12 @@ def _analyze_screen(question: str = "") -> dict[str, Any]:
 
     client = _get_vision_client(api_key)
     img_part = types.Part.from_bytes(data=jpg, mime_type="image/jpeg")
-    # Multi-model fallback across flash-lite / flash pools so 503 traffic spikes recover automatically
+    # Multi-model fallback across Gemini 4 & fast flash-lite pools so 503 traffic spikes recover automatically
     attempts = [
-        ("gemini-3.5-flash-lite", 0.0),
+        ("gemini-4-hydrogen", 0.0),
+        ("gemini-3.5-flash-lite", 0.15),
         ("gemini-3.1-flash-lite", 0.2),
         ("gemini-3.8-flash", 0.3),
-        ("gemini-3.6-flash", 0.3),
     ]
     last_exc: Exception | None = None
     for model_id, delay in attempts:
@@ -1139,7 +1203,7 @@ def _manage_notes(action: str, filename: str = "quick_notes.md", content: str = 
     return {"ok": False, "error": f"Unsupported notes action: {action}"}
 
 
-# Gemini Live API tool declarations (NON_BLOCKING is native/default for gemini-3.8-live)
+# Gemini Live API tool declarations (NON_BLOCKING is native/default for gemini-4-live)
 TOOL_DECLARATIONS: list[types.FunctionDeclaration] = [
     types.FunctionDeclaration(
         name="get_weather",
@@ -1409,7 +1473,7 @@ TOOL_DECLARATIONS: list[types.FunctionDeclaration] = [
     ),
     types.FunctionDeclaration(
         name="find_or_read_files",
-        description="Search for files in Documents/Downloads/Desktop/Pictures/KaelNotes or read a text file inside the user's home folder.",
+        description="Search for files in Documents/Downloads/Desktop/Pictures or Kael's notes folder, or read a text file inside the user's home folder.",
         behavior="NON_BLOCKING",
         parameters={
             "type": "OBJECT",
@@ -1467,7 +1531,7 @@ TOOL_DECLARATIONS: list[types.FunctionDeclaration] = [
     ),
     types.FunctionDeclaration(
         name="manage_notes",
-        description="List, read, write, or append personal notes stored safely inside ~/KaelNotes.",
+        description="List, read, write, or append personal notes stored safely inside Kael's notes folder.",
         behavior="NON_BLOCKING",
         parameters={
             "type": "OBJECT",
@@ -1516,7 +1580,9 @@ async def execute_tool(
             None, _manage_memory, args.get("action", "list"), args.get("fact", "")
         )
     if name == "see_screen":
-        return await loop.run_in_executor(None, _analyze_screen, args.get("question", ""))
+        return await loop.run_in_executor(
+            None, _analyze_screen, args.get("question", ""), on_send_screen
+        )
     if name == "run_in_terminal":
         return await loop.run_in_executor(None, _run_in_terminal, args.get("command", ""))
     if name == "run_command":
